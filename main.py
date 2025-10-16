@@ -14,7 +14,8 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     KeyboardButton,
-    ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+    ReplyKeyboardRemove,
+    CallbackQuery
 )
 from oauth2client.service_account import ServiceAccountCredentials
 from redis.asyncio import Redis
@@ -22,24 +23,84 @@ from redis.asyncio import Redis
 from conf import settings
 from questions import Questions
 
+
 # === ПОДКЛЮЧЕНИЕ GOOGLE SHEETS ===
-try:
-    scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
-    creds = ServiceAccountCredentials.from_json_keyfile_name("focus-conf.json", scope)
-    gs_client = gspread.authorize(creds)
-    sheet = gs_client.open(settings.SPREADSHEET_NAME)
-except Exception as e:
-    print("Ошибка при подключении к таблице:", e)
-    sheet = None
+class GoogleSheetManager:
+    def __init__(self):
+        self.sheet = None
+        self.sheet_register = None
+        self.sheet_statistic = None
+        self._connect()
 
-if sheet:
-    sheet_register = sheet.worksheet("Регистрация")
-    sheet_statistic = sheet.worksheet("Статистика")
-else:
-    sheet_register = sheet_statistic = None
+    def _connect(self):
+        try:
+            scope = [
+                'https://spreadsheets.google.com/feeds',
+                'https://www.googleapis.com/auth/drive'
+            ]
+            creds = ServiceAccountCredentials.from_json_keyfile_name(
+                "focus-conf.json", scope
+            )
+            gs_client = gspread.authorize(creds)
+            self.sheet = gs_client.open(settings.SPREADSHEET_NAME)
+            self.sheet_register = self.sheet.worksheet("Регистрация")
+            self.sheet_statistic = self.sheet.worksheet("Статистика")
+            print("✅ Google Sheets подключены успешно")
+        except Exception as e:
+            print(f"❌ Ошибка при подключении к таблице: {e}")
+
+    def log_stage_click(self, stage_name: str) -> int:
+        """Логирование кликов по стадиям"""
+        if not self.sheet_statistic:
+            print("⚠️ Таблица статистики не подключена.")
+            return 0
+
+        try:
+            data = self.sheet_statistic.get_all_values()
+
+            for i, row in enumerate(data[1:], start=2):
+                if len(row) >= 1 and row[0] == stage_name:
+                    current_count = int(row[1]) if len(row) > 1 and row[1].isdigit() else 0
+                    new_value = current_count + 1
+                    self.sheet_statistic.update_cell(i, 2, new_value)
+                    return new_value
+
+            self.sheet_statistic.append_row([stage_name, 1])
+            return 1
+        except Exception as e:
+            print(f"⚠️ Ошибка логирования: {e}")
+            return 0
+
+    def save_registration(self, user_data: dict, payment_link: str) -> bool:
+        """Сохранение всех данных регистрации одним запросом"""
+        if not self.sheet_register:
+            return False
+
+        try:
+            date = datetime.now().strftime("%d.%m.%Y %H:%M")
+            username = f"@{user_data.get('username', 'Нет username')}"
+
+            row = [
+                date,
+                user_data.get('name', ''),
+                user_data.get('age', ''),
+                user_data.get('phone', ''),
+                username,
+                user_data.get('city', ''),
+                user_data.get('church', ''),
+                user_data.get('info_source', ''),
+                payment_link
+            ]
+
+            self.sheet_register.append_row(row)
+            print(f"✅ Регистрация сохранена: {username}")
+            return True
+        except Exception as e:
+            print(f"⚠️ Ошибка при сохранении регистрации: {e}")
+            return False
 
 
-# ==== СОСТОЯНИЯ ====
+# === СОСТОЯНИЯ ===
 class QuestionsState(StatesGroup):
     waiting_name = State()
     waiting_age = State()
@@ -50,7 +111,9 @@ class QuestionsState(StatesGroup):
     waiting_payment = State()
 
 
-ANTI_SPAM_INTER = 3
+# === ИНИЦИАЛИЗАЦИЯ ===
+ANTI_SPAM_INTERVAL = 3
+GROUP_CHAT_ID = -1003137445184
 
 redis = Redis(
     host=settings.REDIS_HOST,
@@ -60,147 +123,134 @@ redis = Redis(
     decode_responses=True
 )
 
+gs_manager = GoogleSheetManager()
 
-# === НАСТРОЙКА REDIS STORAGE ===
+
 async def create_dispatcher():
+    """Создание бота и диспетчера"""
     storage = RedisStorage(redis=redis)
-
     default_prop = DefaultBotProperties(parse_mode=ParseMode.HTML)
     bot = Bot(token=settings.BOT_TOKEN, default=default_prop)
     dp = Dispatcher(storage=storage)
     return bot, dp
 
 
-def log_stage_click(stage_name: str):
-    """Логирование кликов по стадиям"""
-    if not sheet_statistic:
-        print("⚠️ Таблица статистики не подключена.")
-        return 0
+async def check_spam(user_id: int, action: str) -> bool:
+    """Проверка анти-спама"""
+    key = f"{action}_lock:{user_id}"
 
-    data = sheet_statistic.get_all_values()
-    stage_col = 1
-    count_col = 2
+    if await redis.exists(key):
+        return True
 
-    for i, row in enumerate(data[1:], start=2):
-        if len(row) >= 1 and row[0] == stage_name:
-            try:
-                current_count = int(row[1]) if len(row) > 1 and row[1].isdigit() else 0
-            except ValueError:
-                current_count = 0
-            new_value = current_count + 1
-            sheet_statistic.update_cell(i, count_col, new_value)
-            return new_value
+    await redis.set(key, 1, ex=ANTI_SPAM_INTERVAL)
+    return False
 
-    sheet_statistic.append_row([stage_name, 1])
-    return 1
+
+def format_user_info(user_data: dict) -> str:
+    """Форматирование информации о пользователе"""
+    return (
+        f"👤 ФИО: {user_data.get('name', '—')}\n"
+        f"🎂 Возраст: {user_data.get('age', '—')}\n"
+        f"📞 Телефон: {user_data.get('phone', '—')}\n"
+        f"💬 Telegram: @{user_data.get('username', '—')}\n"
+        f"🏙 Город проживания: {user_data.get('city', '—')}\n"
+        f"⛪️ Церковь: {user_data.get('church', '—')}\n"
+        f"ℹ️ Источник информации: {user_data.get('info_source', '—')}"
+    )
+
+
+async def forward_payment_to_group(bot: Bot, message: Message, user_data: dict) -> str:
+    """Пересылка скриншота оплаты в группу"""
+    try:
+        forwarded_msg = await bot.forward_message(
+            chat_id=GROUP_CHAT_ID,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id
+        )
+
+        user_info = format_user_info(user_data)
+        await bot.send_message(
+            chat_id=GROUP_CHAT_ID,
+            text=user_info,
+            reply_to_message_id=forwarded_msg.message_id
+        )
+
+        chat_id_str = str(GROUP_CHAT_ID)[4:] if str(GROUP_CHAT_ID).startswith("-100") else str(abs(GROUP_CHAT_ID))
+        payment_link = f"https://t.me/c/{chat_id_str}/{forwarded_msg.message_id}"
+
+        print(f"📎 Создана ссылка: {payment_link}")
+        return payment_link
+    except Exception as e:
+        print(f"⚠️ Ошибка при пересылке в группу: {e}")
+        return "Ошибка пересылки"
 
 
 # === ОБРАБОТЧИКИ ===
 async def register_handlers(dp: Dispatcher):
-    async def process_start(user_id: int, send_func, state: FSMContext):
-        """
-        Общая логика /start — вызывается и при команде, и при callback.
-        send_func — функция для отправки сообщений (message.answer или callback.message.answer)
-        """
-        key = f"start_lock:{user_id}"
-
-        if await redis.exists(key):
+    async def process_start(user_id: int, username: str, send_func, state: FSMContext):
+        """Общая логика /start"""
+        if await check_spam(user_id, "start"):
             await send_func(
-                "⏱ Ваше нетерпение не ускорит процесс начала, "
-                "а только нагрузит бота — хватит спамить /start! 😤\n\n"
-                "⚠ Важно!\n📍 Старт обрабатывается лишь раз в 3 секунды️"
+                "⏱ Пожалуйста, подождите немного перед повторным запуском.\n\n"
+                f"⚠️ Команда /start доступна раз в {ANTI_SPAM_INTERVAL} секунды."
             )
             return
 
-        await redis.set(key, 1, ex=ANTI_SPAM_INTER)
-        log_stage_click("Кнопка /start")
+        gs_manager.log_stage_click("Кнопка /start")
         await state.clear()
 
-        inline_kb = ReplyKeyboardMarkup(
-            keyboard=[
-                [KeyboardButton(text="Начать регистрацию")]
-            ], resize_keyboard=True, one_time_keyboard=True
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Начать регистрацию")]],
+            resize_keyboard=True,
+            one_time_keyboard=True
         )
 
-        await send_func(
-            Questions.welcome_mess,
-            reply_markup=inline_kb
-        )
+        await send_func(Questions.welcome_mess, reply_markup=kb)
 
-    # 🔹 1. Команда /start
     @dp.message(CommandStart())
     async def start_command(message: Message, state: FSMContext):
         await process_start(
             user_id=message.from_user.id,
+            username=message.from_user.username,
             send_func=message.answer,
             state=state
         )
 
     @dp.callback_query(F.data == "/start")
     async def start_callback(callback: CallbackQuery, state: FSMContext):
-        await callback.answer()  # закрывает "загрузка..."
-        # Чистим inline-кнопки, если нужно
+        await callback.answer()
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
         except:
             pass
         await process_start(
             user_id=callback.from_user.id,
+            username=callback.from_user.username,
             send_func=callback.message.answer,
             state=state
         )
 
     @dp.message(F.text == "Начать регистрацию")
     async def ask_name(message: Message, state: FSMContext):
-        log_stage_click("Начать регистрацию")
+        gs_manager.log_stage_click("Начать регистрацию")
 
-        if sheet_register:
-            try:
-                date = datetime.now().strftime("%d.%m.%Y %H:%M")
-                username = f"@{message.from_user.username}" if message.from_user.username else "Нет username"
-                sheet_register.append_row([date, "", "", "", username, "", "", "", ""])
-
-                last_row = len(sheet_register.get_all_values())
-                await state.update_data(row_number=last_row)
-                print(f"✅ Создана строка {last_row} для пользователя {username}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при создании строки: {e}")
+        # Сохраняем username для последующего использования
+        await state.update_data(username=message.from_user.username or "")
 
         await message.answer(Questions.q1, reply_markup=ReplyKeyboardRemove())
         await state.set_state(QuestionsState.waiting_name)
 
     @dp.message(QuestionsState.waiting_name)
     async def save_name(message: Message, state: FSMContext):
-        name = message.text.strip()
-        log_stage_click("ФИО")
-
-        data = await state.get_data()
-        row_number = data.get('row_number')
-
-        if sheet_register and row_number:
-            try:
-                sheet_register.update_cell(row_number, 2, name)  # Колонка B
-                print(f"✅ Имя '{name}' добавлено в строку {row_number}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении имени: {e}")
-
+        gs_manager.log_stage_click("ФИО")
+        await state.update_data(name=message.text.strip())
         await message.answer(Questions.q2)
         await state.set_state(QuestionsState.waiting_age)
 
     @dp.message(QuestionsState.waiting_age)
     async def save_age(message: Message, state: FSMContext):
-        age = message.text.strip()
-
-        log_stage_click("Возраст")
-        data = await state.get_data()
-        row_number = data.get('row_number')
-
-        if sheet_register and row_number:
-            try:
-                sheet_register.update_cell(row_number, 3, age)  # Колонка C
-                print(f"✅ Возраст '{age}' добавлен в строку {row_number}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении возраста: {e}")
+        gs_manager.log_stage_click("Возраст")
+        await state.update_data(age=message.text.strip())
 
         kb = ReplyKeyboardMarkup(
             keyboard=[[KeyboardButton(text="📱 Поделиться контактом", request_contact=True)]],
@@ -213,25 +263,13 @@ async def register_handlers(dp: Dispatcher):
 
     @dp.message(QuestionsState.waiting_contact, F.contact)
     async def save_contact(message: Message, state: FSMContext):
-        phone = message.contact.phone_number
-
-        data = await state.get_data()
-        row_number = data.get('row_number')
-
-        log_stage_click("Отправка профиля")
-
-        if sheet_register and row_number:
-            try:
-                sheet_register.update_cell(row_number, 4, phone)
-                print(f"✅ Телефон '{phone}' добавлен в строку {row_number}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении телефона: {e}")
-
+        gs_manager.log_stage_click("Отправка профиля")
+        await state.update_data(phone=message.contact.phone_number)
         await message.answer(Questions.q4, reply_markup=ReplyKeyboardRemove())
         await state.set_state(QuestionsState.waiting_city)
 
     @dp.message(QuestionsState.waiting_contact)
-    async def contact_not_shared(message: Message, state: FSMContext):
+    async def contact_not_shared(message: Message):
         await message.answer(
             "⚠️ Пожалуйста, нажми на кнопку <b>«📱 Поделиться контактом»</b> ниже, "
             "чтобы мы могли связаться с тобой!"
@@ -239,151 +277,61 @@ async def register_handlers(dp: Dispatcher):
 
     @dp.message(QuestionsState.waiting_city)
     async def save_city(message: Message, state: FSMContext):
-        city = message.text.strip()
-
-        data = await state.get_data()
-        row_number = data.get('row_number')
-
-        log_stage_click("Город")
-
-        if sheet_register and row_number:
-            try:
-                sheet_register.update_cell(row_number, 6, city)
-                print(f"✅ Город '{city}' добавлен в строку {row_number}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении города: {e}")
-
+        gs_manager.log_stage_click("Город")
+        await state.update_data(city=message.text.strip())
         await message.answer(Questions.q5)
         await state.set_state(QuestionsState.waiting_church)
 
     @dp.message(QuestionsState.waiting_church)
     async def save_church(message: Message, state: FSMContext):
+        gs_manager.log_stage_click("Название церкви")
         church = message.text.strip()
         if church == "1":
             church = "Не является членом церкви"
 
-        data = await state.get_data()
-        row_number = data.get('row_number')
-
-        log_stage_click("Название церкви")
-
-        if sheet_register and row_number:
-            try:
-                sheet_register.update_cell(row_number, 7, church)
-                print(f"✅ Церковь '{church}' добавлена в строку {row_number}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении церкви: {e}")
-
+        await state.update_data(church=church)
         await message.answer(Questions.q6)
         await state.set_state(QuestionsState.waiting_info)
 
     @dp.message(QuestionsState.waiting_info)
     async def save_info(message: Message, state: FSMContext):
-        info_source = message.text.strip()
-
-        data = await state.get_data()
-        row_number = data.get('row_number')
-
-        log_stage_click("Источник информации")
-
-        if sheet_register and row_number:
-            try:
-                sheet_register.update_cell(row_number, 8, info_source)  # Колонка H
-                print(f"✅ Источник '{info_source}' добавлен в строку {row_number}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении источника: {e}")
+        gs_manager.log_stage_click("Источник информации")
+        await state.update_data(info_source=message.text.strip())
 
         await message.answer(Questions.payment_info)
         await state.set_state(QuestionsState.waiting_payment)
 
     @dp.message(QuestionsState.waiting_payment, F.photo | F.document)
     async def save_payment(message: Message, state: FSMContext, bot: Bot):
-        # Определяем тип файла
-        if message.photo:
-            log_stage_click("Скрин")
-            file_type = "фото"
-        elif message.document:
-            file_type = "документ"
+        gs_manager.log_stage_click("Скрин")
+
+        user_data = await state.get_data()
+
+        payment_link = await forward_payment_to_group(bot, message, user_data)
+
+        success = gs_manager.save_registration(user_data, payment_link)
+
+        if success:
+            await message.answer(Questions.end_info)
         else:
-            return
-
-        data = await state.get_data()
-        row_number = data.get('row_number')
-
-        # Получаем данные пользователя из таблицы
-        user_info = ""
-        if sheet_register and row_number:
-            try:
-                row_data = sheet_register.row_values(row_number)
-                name = row_data[1] if len(row_data) > 1 else "—"
-                age = row_data[2] if len(row_data) > 2 else "—"
-                phone = row_data[3] if len(row_data) > 3 else "—"
-                username = row_data[4] if len(row_data) > 4 else "—"
-                city = row_data[5] if len(row_data) > 5 else "—"
-                church = row_data[6] if len(row_data) > 6 else "—"
-                info_source = row_data[7] if len(row_data) > 7 else "—"
-
-                user_info = (
-                    f"👤 ФИО: {name}\n"
-                    f"🎂 Возраст: {age}\n"
-                    f"📞 Телефон: {phone}\n"
-                    f"💬 Telegram: {username}\n"
-                    f"🏙 Город проживания: {city}\n"
-                    f"⛪️ Церковь: {church}\n"
-                    f"ℹ️ Источник информации: {info_source}"
-                )
-            except Exception as e:
-                print(f"⚠️ Ошибка при получении данных пользователя: {e}")
-                user_info = "Ошибка получения данных"
-
-        # === Пересылка скриншотов/документов ===
-        GROUP_CHAT_ID = -1003137445184
-        try:
-            forwarded_msg = await bot.forward_message(
-                chat_id=GROUP_CHAT_ID,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id
+            await message.answer(
+                "✅ Регистрация получена!\n\n"
+                "⚠️ Возможны проблемы с сохранением в таблицу, "
+                "но ваша заявка сохранена в системе."
             )
 
-            # Отправляем информацию о пользователе как ответ на пересланное сообщение
-            if user_info:
-                await bot.send_message(
-                    chat_id=GROUP_CHAT_ID,
-                    text=user_info,
-                    reply_to_message_id=forwarded_msg.message_id
-                )
-
-            # Формат: https://t.me/c/{chat_id без -100}/{message_id}
-            if str(GROUP_CHAT_ID).startswith("-100"):
-                chat_id_str = str(GROUP_CHAT_ID)[4:]
-            else:
-                chat_id_str = str(abs(GROUP_CHAT_ID))
-
-            payment_link = f"https://t.me/c/{chat_id_str}/{forwarded_msg.message_id}"
-            print(f"📎 Создана ссылка: {payment_link}")
-
-        except Exception as e:
-            print(f"⚠️ Ошибка при пересылке {file_type} в группу: {e}")
-            payment_link = "Ошибка пересылки"
-
-        if sheet_register and row_number:
-            try:
-                sheet_register.update_cell(row_number, 9, payment_link)
-                print(f"✅ Ссылка на оплату добавлена в строку {row_number}")
-            except Exception as e:
-                print(f"⚠️ Ошибка при добавлении ссылки на оплату: {e}")
-
-        await message.answer(Questions.end_info)
         await state.clear()
 
     @dp.message(QuestionsState.waiting_payment)
-    async def payment_not_photo(message: Message, state: FSMContext):
+    async def payment_not_photo(message: Message):
         await message.answer(
-            "⚠️ Пожалуйста, пришли <b>скриншот, фото или PDF-документ</b> подтверждения перевода!"
+            "⚠️ Пожалуйста, пришли <b>скриншот, фото или PDF-документ</b> "
+            "подтверждения перевода!"
         )
 
 
 async def main():
+    """Основной цикл работы бота"""
     while True:
         try:
             bot, dp = await create_dispatcher()
@@ -392,8 +340,9 @@ async def main():
             print("🤖 Бот запущен!")
             await dp.start_polling(bot)
         except Exception as e:
-            print("❌ Произошла ошибка, бот перезапустится через 5 секунд")
+            print(f"❌ Произошла ошибка: {e}")
             traceback.print_exc()
+            print("🔄 Перезапуск через 5 секунд...")
             await asyncio.sleep(5)
 
 
