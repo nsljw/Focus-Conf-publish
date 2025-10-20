@@ -13,7 +13,6 @@ charset-normalizer==3.4.4
 frozenlist==1.8.0
 google-auth==2.41.1
 google-auth-oauthlib==1.2.2
-gspread==6.2.1
 httplib2==0.31.0
 idna==3.11
 magic-filter==1.0.12
