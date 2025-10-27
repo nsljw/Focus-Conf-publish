@@ -212,11 +212,12 @@ async def forward_payment_to_group(
         chat_id_str = str(GROUP_CHAT_ID).removeprefix("-100")
         payment_link = f"https://t.me/c/{chat_id_str}/{forwarded_msg.message_id}"
 
-        # Кнопка с user_id внутри callback_data
+        # ИСПРАВЛЕНО: Передаём реальный user_id
+        user_id = message.from_user.id
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(
                 text="🎁 Выдать Купон",
-                callback_data=f"get_coupon:{user_data.get('user_id')}"
+                callback_data=f"get_coupon:{user_id}"
             )]
         ])
 
@@ -268,14 +269,50 @@ def create_router(
 
         await send_func(Questions.welcome_mess, reply_markup=kb)
 
-    @router.callback_query(F.data("get_coupon"))
-    async def get_coupon(callback: CallbackQuery):
-        user_id = callback.message.from_user.id
-        promo = await db.create_promo(user_id, promo_gen.generate_unique())
+    @router.callback_query(F.data.startswith("get_coupon:"))
+    async def get_coupon(callback: CallbackQuery, bot: Bot):
+        """Выдача купона пользователю через ЛС"""
+        try:
+            # Извлекаем user_id из callback_data
+            user_id = int(callback.data.split(":")[1])
 
-        await db.get_promo(promo)
-        await callback.message.answer(f"🎁 <b>Вам выдали одноразовый купон на бесплатный кофе в xxx!</b>\n"
-                                      f"Ваш купон: <code> {promo}</code>", parse_mode=ParseMode.HTML)
+            # Генерируем уникальный промокод
+            promo = await promo_gen.generate_unique(user_id)
+
+            # Отправляем купон пользователю в ЛС
+            try:
+                await bot.send_message(
+                    chat_id=user_id,
+                    text=(
+                        f"✅ <b>Твоя регистрация подтверждена!</b>\n\n"
+                        "Спасибо, что присоединился к конференции FOCUS 🔥\n\n"
+                        f"🎉 Держи свой промокод для участия в игровом автомате возле кофейни на конференции: \n<code>{promo}</code>\n\n"
+                        f"🎰 Используй его 8 декабря — и получи шанс выиграть бесплатный кофе ☕\n\n"
+                        f"Мы рады, что ты с нами!\n"
+                        f"До встречи на FOCUS 🙌"
+                    ),
+                    parse_mode=ParseMode.HTML
+                )
+
+                # Подтверждение в группе
+                await callback.answer("✅ Купон отправлен пользователю!", show_alert=True)
+
+                # Убираем кнопку после выдачи
+                await callback.message.edit_reply_markup(reply_markup=None)
+
+                logger.info(f"✅ Купон {promo} выдан пользователю {user_id}")
+
+            except Exception as send_error:
+                # Если пользователь заблокировал бота
+                await callback.answer(
+                    "⚠️ Не удалось отправить купон. Пользователь заблокировал бота.",
+                    show_alert=True
+                )
+                logger.error(f"❌ Ошибка отправки купона пользователю {user_id}: {send_error}")
+
+        except Exception as e:
+            await callback.answer("❌ Ошибка при выдаче купона", show_alert=True)
+            logger.error(f"❌ Ошибка в get_coupon: {e}", exc_info=True)
 
     @router.message(CommandStart())
     async def start_command(message: Message, state: FSMContext):
@@ -380,12 +417,16 @@ def create_router(
 
     @router.message(RegistrationStates.payment, F.photo | F.document)
     async def process_payment(message: Message, state: FSMContext, bot: Bot):
+        """Обработка платежа"""
         # Параллельное выполнение
         log_task = asyncio.create_task(gs_manager.log_stage_click("Скрин"))
         data_task = asyncio.create_task(state.get_data())
 
         await log_task
         user_data = await data_task
+
+        user_data['user_id'] = message.from_user.id
+        user_data['username'] = message.from_user.username or "Нет username"
 
         payment_link = await forward_payment_to_group(bot, message, user_data)
         success = await gs_manager.save_registration(user_data, payment_link)

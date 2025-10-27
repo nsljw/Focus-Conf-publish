@@ -104,7 +104,7 @@ class PromoCodeGenerator:
             length: Длина числовой части промокода
         """
         self.db = db_instance
-        self.prefix = "praiseonlyjesus"
+        self.prefix = "FOCUS-"
         self.length = length
 
     async def generate_unique(self, user_id: int) -> str:
